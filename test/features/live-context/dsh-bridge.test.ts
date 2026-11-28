@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { apply as dshHost } from "../../../dsh/index.ts";
 // Test-only import: the plugin bundle must not load a second copy of this host
 // package (its tool scheduler is keyed by a module-level Symbol), but the test
@@ -1498,6 +1499,7 @@ interface AutoClearHost {
 	readonly session: TestSession;
 	readonly emit: (name: string, ...args: unknown[]) => Promise<unknown>;
 	readonly preStep: () => Promise<unknown>;
+	readonly logs: readonly string[];
 	readonly status: () => Promise<string>;
 	readonly canaryLines: () => Array<Record<string, unknown>>;
 	readonly clearRecords: () => Array<Record<string, unknown>>;
@@ -1555,6 +1557,7 @@ async function startAutoClearHost(
 		session,
 		emit: (name: string, ...args: unknown[]) => root.emit(name, ...args),
 		preStep: () => agentContext.emit("agent/pre-step", { agent }, async () => ({ kind: "enter" })),
+		logs,
 		async status() {
 			const result = await command.handler({ agent, rawInput: "status" });
 			return String(result.text ?? "");
@@ -1590,11 +1593,15 @@ async function settle(): Promise<void> {
 	for (let index = 0; index < 4; index += 1) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-function setAutoClearEnabled(session: TestSession, enabled: boolean): void {
+function editHostConfig(session: TestSession, edit: (config: any) => void): void {
 	const cwd = String(session.header?.cwd);
 	const config = JSON.parse(fs.readFileSync(path.join(cwd, ".oh-my-clm.json"), "utf8"));
-	config.autoClear.enabled = enabled;
+	edit(config);
 	writeConfig(cwd, config);
+}
+
+function setAutoClearEnabled(session: TestSession, enabled: boolean): void {
+	editHostConfig(session, (config) => { config.autoClear.enabled = enabled; });
 }
 
 test("DSH stops automatic clearing after enabled changes from true to false", async () => {
@@ -1684,6 +1691,133 @@ test("DSH preserves clearing history across disable and re-enable", async () => 
 	} finally {
 		fs.rmSync(path.dirname(sessionMirrorPath(String(host.session.id))), { recursive: true, force: true });
 	}
+});
+
+test("DSH hot reload does not wait for a writer or arm a stale writer", { timeout: 5000 }, async (t) => {
+	const host = await startAutoClearHost("dsh-slow-auto-clear-writer");
+	const cwd = String(host.session.header?.cwd);
+	const slow = path.join(cwd, "slow-seam.mjs");
+	const key = Symbol.for("oh-my-clm/test/slow-seam");
+	const globals = globalThis as Record<symbol, unknown>;
+	let enter!: () => void;
+	let release!: () => void;
+	const started = new Promise<void>((resolve) => { enter = resolve; });
+	globals[key] = { enter, wait: new Promise<void>((resolve) => { release = resolve; }) };
+	t.after(() => {
+		release();
+		delete globals[key];
+		fs.rmSync(cwd, { recursive: true, force: true });
+	});
+	fs.writeFileSync(slow, `const { enter, wait } = globalThis[Symbol.for("oh-my-clm/test/slow-seam")];
+enter();
+await wait;
+export function appendPluginRecord(session, type, data) {
+	session.record(type, { ...data, staleWriter: true });
+	return 1;
+}
+`);
+	editHostConfig(host.session, (config) => { config.host.pluginRecordModule = slow; });
+	let entered = false;
+	const request = host.preStep().then(() => { entered = true; });
+	try {
+		await started;
+		await settle();
+		assert.equal(entered, true, "the request must enter before the module is released");
+		editHostConfig(host.session, (config) => { config.host.pluginRecordModule = path.join(cwd, "seam.mjs"); });
+		await host.preStep();
+		await import(pathToFileURL(path.join(cwd, "seam.mjs")).href);
+	} finally {
+		release();
+		await request;
+		await import(pathToFileURL(slow).href);
+	}
+	await settle();
+	appendRead(host.session, "old", "old file contents");
+	appendRead(host.session, "new", "new file contents");
+	host.session.record("step/start", { turn: 1, step: 1 });
+	host.session.record("turn/end", { turn: 1 });
+	await settle();
+	assert.equal(host.clearRecords().length, 1);
+	assert.equal(host.clearRecords()[0]?.staleWriter, undefined);
+});
+
+test("DSH hot reload preserves the previous selector if replay fails", async (t) => {
+	const host = await startAutoClearHost("dsh-failed-auto-clear-replay");
+	const { session } = host;
+	t.after(() => fs.rmSync(path.dirname(sessionMirrorPath(String(session.id))), { recursive: true, force: true }));
+	appendRead(session, "old", "old file contents");
+	appendRead(session, "new", "new file contents");
+	const snapshot = session.snapshotEvents;
+	Object.assign(session, { snapshotEvents: () => [
+		...snapshot(),
+		{ seq: session.seq, type: "tool/call", data: { callId: "bad", name: "read", get arguments() {
+			throw new Error("injected replay failure");
+		} } },
+	] });
+	editHostConfig(session, (config) => { config.autoClear.minBlocks = 2; });
+	try {
+		assert.deepEqual(await host.preStep(), [{ kind: "enter" }]);
+	} finally {
+		Object.assign(session, { snapshotEvents: snapshot });
+	}
+	assert.ok(host.logs.some((line) => line.includes("injected replay failure")));
+	session.record("step/start", { turn: 1, step: 1 });
+	session.record("turn/end", { turn: 1 });
+	await settle();
+	assert.equal(host.clearRecords().length, 1, "the previous selector and gate must still work");
+});
+
+test("DSH hot reload retains only a spent mid-turn allowance", async (t) => {
+	const host = await startAutoClearHost("dsh-mid-turn-reload");
+	const { session } = host;
+	t.after(() => fs.rmSync(path.dirname(sessionMirrorPath(String(session.id))), { recursive: true, force: true }));
+	editHostConfig(session, (config) => { config.autoClear.midTurnSuffixTokens = 1024; });
+	await host.preStep();
+	appendRead(session, "old", "old ".repeat(900));
+	session.record("step/start", { turn: 1, step: 2 });
+	appendRead(session, "new", "new file contents");
+	session.record("step/end", { turn: 1, step: 2 });
+	editHostConfig(session, (config) => { config.autoClear.minBlocks = 2; });
+	await host.preStep();
+	await settle();
+	assert.equal(host.clearRecords().length, 0, "reload cancels the queued pass");
+	session.record("step/start", { turn: 1, step: 3 });
+	session.record("step/end", { turn: 1, step: 3 });
+	await settle();
+	assert.equal(host.clearRecords().length, 1, "the canceled pass did not spend the allowance");
+
+	appendRead(session, "other-old", "old ".repeat(900), "src/b.ts");
+	session.record("step/start", { turn: 1, step: 4 });
+	appendRead(session, "other-new", "new file contents", "src/b.ts");
+	editHostConfig(session, (config) => { config.autoClear.minBlocks = 1; });
+	await host.preStep();
+	session.record("step/end", { turn: 1, step: 4 });
+	await settle();
+	assert.equal(host.clearRecords().length, 1, "reload must not refill a spent allowance");
+	session.record("turn/end", { turn: 1 });
+	await settle();
+	assert.equal(host.clearRecords().length, 2, "the second candidate was eligible at the turn boundary");
+});
+
+test("DSH canary disable takes effect for empty and nonempty batches without another request", async (t) => {
+	const host = await startAutoClearHost("dsh-canary-disable-between-requests");
+	const { session } = host;
+	t.after(() => fs.rmSync(path.dirname(sessionMirrorPath(String(session.id))), { recursive: true, force: true }));
+	session.record("turn/end", { turn: 1 });
+	await settle();
+	const before = host.canaryLines().length;
+	assert.equal(before, 1, "an enabled canary records even empty boundaries");
+	session.record("turn/end", { turn: 2 });
+	editHostConfig(session, (config) => { config.autoClear.enabled = config.autoClear.canary = false; });
+	await settle();
+	assert.equal(host.canaryLines().length, before, "an empty batch must not record after disabling");
+	appendRead(session, "old", "old file contents");
+	appendRead(session, "new", "new file contents");
+	session.record("step/start", { turn: 3, step: 1 });
+	session.record("turn/end", { turn: 3 });
+	await settle();
+	assert.equal(host.canaryLines().length, before, "a nonempty batch must not record after disabling");
+	assert.equal(host.clearRecords().length, 0);
 });
 
 test("the canary ledger records what one pass must re-prefill", async () => {
