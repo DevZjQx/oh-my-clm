@@ -209,27 +209,17 @@ function feedCanary(ctx, session, event, state, allowPass = true) {
     const boundary = typeof turn === "number" && Number.isSafeInteger(turn) ? turn : undefined;
     const batch = state.tracker.peekBatch(boundary);
     const usage = hostUsageFor(session, state.config);
-    const suffixTokens = dshBatchSuffixTokens(session, batch.candidates);
-    if (batch.candidates.length === 0) {
-        // An empty batch is a decision too: the selector looked and found nothing.
-        // Recording it is what separates "no rot yet" from a gate that never opens.
-        state.auto.last = { turn, candidates: 0, tokens: 0, outcome: "no-candidate" };
-        if (canaryEnabled(state.config)) {
-            writeCanaryRecord(ctx, session, state, settlementOf(state, { turn }, batch, false, usage));
-        }
-        resetTurnQuality(state);
-        return;
+    // Queue empty batches too so every ledger write uses the same live switch.
+    let gate = false;
+    let suffixTokens;
+    if (batch.candidates.length > 0) {
+        suffixTokens = dshBatchSuffixTokens(session, batch.candidates);
+        const volume = batchPassesGate(batch, state.gate, usage?.tokens ?? 0, usage?.contextWindow ?? 0);
+        const money = moneyVerdict(state.config, batch, suffixTokens);
+        gate = state.config.autoClear.channel === "both" ? volume || money : volume && money;
     }
     // Snapshot before scheduling: the turn counters belong to the turn that just
     // ended, and the host may append the next turn before the deferred pass runs.
-    // The channel decides together with the volume gate: `rot` is today's shape,
-    // `money` additionally refuses a batch whose suffix cannot amortize, and
-    // `both` falls back to rot for exactly those batches.
-    const volume = batchPassesGate(batch, state.gate, usage?.tokens ?? 0, usage?.contextWindow ?? 0);
-    const money = moneyVerdict(state.config, batch, suffixTokens);
-    const gate = state.config.autoClear.channel === "both"
-        ? volume || money
-        : volume && money;
     const settlement = settlementOf(state, { turn }, batch, gate, usage, suffixTokens);
     resetTurnQuality(state);
     scheduleSettlement(ctx, session, state, settlement);
@@ -265,7 +255,7 @@ function maybeMidTurnPass(ctx, session, state, turn, step) {
     const stepNumber = typeof step === "number" && Number.isSafeInteger(step) ? step : undefined;
     if (turnNumber === undefined || stepNumber === undefined)
         return;
-    if (state.midTurnTurn === turnNumber)
+    if (turnNumber <= (state.auto.midTurnSpent ?? -Infinity) || state.midTurnPending.has(turnNumber))
         return;
     const batch = liveBatchOf(state, state.tracker.peekBatch(turnNumber));
     if (batch.candidates.length === 0)
@@ -297,10 +287,11 @@ function maybeMidTurnPass(ctx, session, state, turn, step) {
     // chance inside this same turn. Reserve it now — a second `step/end` in the
     // same tick must not schedule a second break — and hand it back if nothing was
     // written.
-    state.midTurnTurn = turnNumber;
+    state.midTurnPending.add(turnNumber);
     scheduleSettlement(ctx, session, state, settlement, (applied) => {
-        if (!applied)
-            state.midTurnTurn = undefined;
+        state.midTurnPending.delete(turnNumber);
+        if (applied)
+            state.auto.midTurnSpent = Math.max(state.auto.midTurnSpent ?? -Infinity, turnNumber);
     });
 }
 /** Everything one settlement needs, read at the boundary it belongs to. */
@@ -337,15 +328,15 @@ function scheduleSettlement(ctx, session, state, settlement, onSettled) {
     queueMicrotask(() => {
         if (state.disposed === true)
             return;
+        let applied = false;
         try {
-            // Not `onSettled?.(runPass(...))`: an optional call does not evaluate its
-            // arguments, so the settlement itself would be skipped whenever there is
-            // no callback to hand the result to.
-            const applied = runPass(ctx, session, state, settlement);
-            onSettled?.(applied);
+            applied = runPass(ctx, session, state, settlement);
         }
         catch (error) {
             ctx.logger?.warn?.(`oh-my-clm: settlement failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        finally {
+            onSettled?.(applied);
         }
     });
 }
@@ -357,23 +348,27 @@ function scheduleSettlement(ctx, session, state, settlement, onSettled) {
  */
 function runPass(ctx, session, state, settlement) {
     const { where, gate } = settlement;
+    // The file can change after the boundary queued this pass. Recheck the
+    // switches before any durable write, even when no new request has started.
+    const liveConfig = sessionConfig(session);
+    const recordCanary = canaryEnabled(state.config) && canaryEnabled(liveConfig);
     // Two boundaries announced in one tick (a step that ends its turn) both capture
     // the same live blocks, and the settlement queued first retires them. Trim to
     // what is still live, or the same target is written twice and the pass, the
     // freed tokens and the breaker's denominator are all counted twice.
     const batch = liveBatchOf(state, settlement.batch);
     if (batch.candidates.length === 0) {
-        // The honest report: this boundary saw only what a pass ahead of it already
-        // cleared.
+        // There were either no candidates to begin with or none survived an
+        // earlier settlement.
         state.auto.last = { turn: where.turn, candidates: 0, tokens: 0, outcome: "no-candidate" };
-        if (canaryEnabled(state.config))
+        if (recordCanary)
             writeCanaryRecord(ctx, session, state, { ...settlement, batch });
         return false;
     }
     // Execute first, then log: the ledger's quality block reports what this pass
     // actually did (blocks retired, tokens freed), so writing it before the write
     // would report the previous pass's totals one boundary late.
-    const enabled = autoClearEnabled(state.config);
+    const enabled = autoClearEnabled(state.config) && autoClearEnabled(liveConfig);
     const blocked = enabled ? admitClear(state, gate, settlement.usage) : undefined;
     const applied = enabled && blocked === undefined ? applyClear(ctx, session, state, batch) : false;
     // A settlement that cleared nothing still has to say which check stopped it;
@@ -384,7 +379,7 @@ function runPass(ctx, session, state, settlement) {
         tokens: batch.tokens,
         outcome: passOutcome(applied, blocked, enabled, gate),
     };
-    if (canaryEnabled(state.config))
+    if (recordCanary)
         writeCanaryRecord(ctx, session, state, { ...settlement, batch });
     return applied;
 }
@@ -753,6 +748,7 @@ function seedCanary(ctx, session, projection, config) {
             reread: createRereadPolicy(),
         },
         writer: { state: "pending" },
+        midTurnPending: new Set(),
     };
     const history = session.snapshotEvents?.() ?? [];
     for (const event of history) {
@@ -1232,7 +1228,8 @@ function autoClearStatusText(state) {
         : `last: ${last.outcome} (turn ${String(last.turn ?? "?")}, ${last.candidates} candidate(s), ~${last.tokens} tok)`;
     if (!state.config.autoClear.enabled) {
         const stop = state.auto.stop === undefined ? "open" : `stopped (${state.auto.stop})`;
-        return `auto-clear: canary only · ${midTurn} · ${state.auto.passes} pass(es) · ~${state.auto.clearedTokens} tokens cleared · ${stop} · ${state.auto.rereads} re-read(s) · ${state.auto.errorRereads} error re-read(s)${refused} · ${lastText}`;
+        const mode = canaryEnabled(state.config) ? "canary only" : "off";
+        return `auto-clear: ${mode} · ${midTurn} · ${state.auto.passes} pass(es) · ~${state.auto.clearedTokens} tokens cleared · ${stop} · ${state.auto.rereads} re-read(s) · ${state.auto.errorRereads} error re-read(s)${refused} · ${lastText}`;
     }
     const armed = state.writer.state === "missing"
         ? "off: this host exposes no ignorable plugin-record seam"
@@ -1346,6 +1343,60 @@ export function apply(ctx) {
     const canaries = new Map();
     const projection = { ready: false };
     installClearProjection(ctx, projection);
+    // Reuse in-flight resolution when a selector is replaced with the same
+    // module. Only the current generation may install the result.
+    const resolvingWriters = new Map();
+    const armWriter = async (key, canary) => {
+        const module = canary.config.host.pluginRecordModule;
+        let resolving = resolvingWriters.get(module);
+        if (resolving === undefined) {
+            resolving = resolvePluginRecordWriter(module).finally(() => { resolvingWriters.delete(module); });
+            resolvingWriters.set(module, resolving);
+        }
+        const seam = await resolving;
+        if (canary.disposed || canaries.get(key) !== canary)
+            return;
+        canary.writer = seam ? { state: "ready", seam } : { state: "missing" };
+        if (!seam) {
+            if (canary.auto.stop !== "breaker")
+                canary.auto.stop = "unrecordable";
+            ctx.logger?.warn?.(`oh-my-clm: autoClear.enabled is set but ${module} exposes no appendPluginRecord seam; clearing stays off for session ${key}`);
+        }
+        else if (canary.auto.stop === "unrecordable") {
+            delete canary.auto.stop;
+        }
+    };
+    const refreshCanary = (session, initialConfig) => {
+        const key = String(session.id);
+        const warn = (error) => ctx.logger?.warn?.(`oh-my-clm: live-context clearing could not be refreshed for session ${key}: ${error instanceof Error ? error.message : String(error)}`);
+        try {
+            const config = initialConfig ?? sessionConfig(session);
+            const previous = canaries.get(key);
+            if (previous && JSON.stringify(previous.config) === JSON.stringify(config))
+                return;
+            if (!previous && !canaryEnabled(config) && !autoClearEnabled(config))
+                return;
+            // Seed before replacing the old selector: replay failure must not
+            // interrupt the request or discard its last working runtime.
+            const seeded = seedCanary(ctx, session, projection, config);
+            const canary = previous ? {
+                ...seeded,
+                auto: previous.auto,
+                reported: previous.reported,
+                writer: previous.config.host.pluginRecordModule === config.host.pluginRecordModule
+                    ? previous.writer
+                    : seeded.writer,
+            } : seeded;
+            if (previous)
+                previous.disposed = true;
+            canaries.set(key, canary);
+            if (autoClearEnabled(config) && canary.writer.state === "pending")
+                return armWriter(key, canary).catch(warn);
+        }
+        catch (error) {
+            warn(error);
+        }
+    };
     ctx.effect?.(() => () => {
         states.clear();
         for (const canary of canaries.values())
@@ -1404,31 +1455,12 @@ export function apply(ctx) {
         const config = loaded.config;
         for (const warning of loaded.warnings)
             ctx.logger?.warn?.(`oh-my-clm: ${warning}`);
-        // This listener is async and the host does not await it, so an exception
-        // here would surface as an unhandled rejection instead of a broken session.
-        // Failing to arm clearing only costs the optimisation, never the transcript.
-        try {
-            if (canaryEnabled(config) || autoClearEnabled(config)) {
-                const canary = seedCanary(ctx, session, projection, config);
-                canaries.set(key, canary);
-                if (autoClearEnabled(config)) {
-                    // Resolving the seam is async because the plugin cannot depend on the
-                    // host package. A boundary that arrives meanwhile skips (not latches);
-                    // a host without the seam latches `unrecordable` and says why once.
-                    const seam = await resolvePluginRecordWriter(config.host.pluginRecordModule);
-                    canary.writer = seam ? { state: "ready", seam } : { state: "missing" };
-                    if (!seam) {
-                        canary.auto.stop = "unrecordable";
-                        ctx.logger?.warn?.(`oh-my-clm: autoClear.enabled is set but ${config.host.pluginRecordModule} exposes no appendPluginRecord seam; clearing stays off for session ${key}`);
-                    }
-                }
-            }
-        }
-        catch (error) {
-            ctx.logger?.warn?.(`oh-my-clm: live-context clearing could not be armed for session ${key}: ${error instanceof Error ? error.message : String(error)}`);
-        }
+        const writerReady = refreshCanary(session, config);
         const agentContext = agent.ctx ?? ctx;
         const disposePreStep = agentContext.on("agent/pre-step", async (_payload, next) => {
+            // A pending writer skips clearing, never the model request.
+            if (states.get(key) === state)
+                void refreshCanary(session);
             // agent/pre-step runs before step/start, so DSH is not accepting a
             // step-scoped developer/message replacement yet. A mutation there
             // would fail validation or, worse, commit an event whose turn/step
@@ -1442,6 +1474,7 @@ export function apply(ctx) {
         // The agent context owns the listener, while this effect also makes the
         // plugin's disposer explicit when a profile unloads first.
         ctx.effect?.(() => disposePreStep, `oh-my-clm.agent(${key})`);
+        await writerReady;
     });
     ctx.on("session/event", (session, event) => {
         const key = String(session.id);
