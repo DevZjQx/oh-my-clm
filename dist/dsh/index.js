@@ -5,7 +5,7 @@ import { appendPrivateLine, writePrivateText } from "../src/lib/clm-files.js";
 import { BREAKER_KEY_REREADS, REFETCH_TOOL_NAMES, SupersessionTracker, batchPassesGate, batchNetTokens, candidateRefused, createRereadPolicy, noteKeyReread, parseToolArguments, targetKeyOf, } from "../src/features/live-context/auto-clear.js";
 import { CLEAR_EVENT_TYPE, CLEAR_VERSION, CLEAR_LABEL_MAX_CHARS, CLEAR_PLACEHOLDER_MAX_CHARS, clearPlaceholder, clearProjection, } from "../src/features/live-context/clear-projection.js";
 import { dshPromptText } from "../src/features/live-context/context-prompt.js";
-import { resolvePluginRecordWriter, } from "../src/features/live-context/plugin-record.js";
+import { PLUGIN_RECORD_MODULE, PLUGIN_RECORD_MODULE_STORE, resolvePluginRecordWriter, } from "../src/features/live-context/plugin-record.js";
 import { batchSuffixTokens, buildDshMirrorRecords, dshBatchSuffixTokens, dshBlockIndexText, dshOpenTurnStep, dshSurfaceTokensAfterEach, dshTriggerView, executeDshCleanup, reconcileDshMirror, } from "../src/features/live-context/dsh-bridge.js";
 import { estimateMirrorTokens, estimateTokens, hostUsageOf, renderMirror, } from "../src/features/live-context/context-format.js";
 import { formatCleanupToolResult, parseCleanupArgs, parseCleanupResultCopy, } from "../src/features/live-context/context-cleanup.js";
@@ -1360,7 +1360,13 @@ export function apply(ctx) {
         if (!seam) {
             if (canary.auto.stop !== "breaker")
                 canary.auto.stop = "unrecordable";
-            ctx.logger?.warn?.(`oh-my-clm: autoClear.enabled is set but ${module} exposes no appendPluginRecord seam; clearing stays off for session ${key}`);
+            // The default specifier names the pre-0.3 module, but resolution also
+            // probes the 0.3 store package; the warning must not send a 0.3 user
+            // hunting a seam in a package that no longer owns one.
+            const tried = module === PLUGIN_RECORD_MODULE
+                ? `${PLUGIN_RECORD_MODULE_STORE} or ${PLUGIN_RECORD_MODULE}`
+                : module;
+            ctx.logger?.warn?.(`oh-my-clm: autoClear.enabled is set but no appendPluginRecord seam was found in ${tried}; clearing stays off for session ${key}`);
         }
         else if (canary.auto.stop === "unrecordable") {
             delete canary.auto.stop;

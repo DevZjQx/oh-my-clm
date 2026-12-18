@@ -11,8 +11,11 @@
  *
  * `appendPluginRecord(session, type, data)` is the host's seam for exactly this
  * case: it commits `ignorable: true` with a `plugin:`-namespaced type, which a
- * reader that does not recognize it retains and skips. It lives in
- * `@deepseek-ai/dsh-session`, which the plugin does not import statically: a
+ * reader that does not recognize it retains and skips. The seam's home package
+ * depends on the host: DSH 0.2 keeps it in `@deepseek-ai/dsh-session`, while
+ * DSH 0.3 moved it (with the `Session` class) to
+ * `@deepseek-ai/dsh-session-store` and left only types and validation in
+ * `@deepseek-ai/dsh-session`. Neither package is imported statically: a
  * profile install resolves the plugin's own dependencies, not the host's, so a
  * static import would fail to load the plugin in the very profile it ships to.
  *
@@ -29,7 +32,7 @@
  * that has clearing enabled silently latches `unrecordable`. The host's own
  * entry point is the one anchor that is always on the same resolution path as
  * the running session: `process.argv[1]` is `.../@deepseek-ai/dsh/lib/bin.js`,
- * whose ancestor `node_modules` owns the exact `dsh-session` copy the session
+ * whose ancestor `node_modules` owns the exact session package copy the session
  * was built from. Resolution tries, in order:
  *
  * 1. the specifier as given (a `file:` URL or absolute path also works);
@@ -38,8 +41,11 @@
  *
  * The last step is a fallback, not a guess: every candidate is a real Node
  * resolution, and the resolved module must expose a callable
- * `appendPluginRecord`. `host.pluginRecordModule` overrides the specifier so
- * the harness (and an unusual host layout) can point at its own seam.
+ * `appendPluginRecord`. When the config keeps the default specifier, both seam
+ * homes are probed — the 0.3 store package first, then the 0.2 session package —
+ * so one install serves hosts on either side of the move.
+ * `host.pluginRecordModule` overrides the specifier so the harness (and an
+ * unusual host layout) can point at its own seam; an override is tried alone.
  */
 var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExtension) || function (path, preserveJsx) {
     if (typeof path === "string" && /^\.\.?\//.test(path)) {
@@ -53,8 +59,15 @@ import { createRequire } from "node:module";
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
-/** Host module (or config override) that owns the ignorable plugin-record seam. */
+/** Host module (or config override) that owned the seam before DSH 0.3. */
 export const PLUGIN_RECORD_MODULE = "@deepseek-ai/dsh-session";
+/** Host module that owns the seam (and the `Session` class) on DSH 0.3+. */
+export const PLUGIN_RECORD_MODULE_STORE = "@deepseek-ai/dsh-session-store";
+/** Seam homes probed for the default specifier, newest host first. */
+const DEFAULT_PLUGIN_RECORD_MODULES = [
+    PLUGIN_RECORD_MODULE_STORE,
+    PLUGIN_RECORD_MODULE,
+];
 function isRecord(value) {
     return typeof value === "object" && value !== null;
 }
@@ -140,10 +153,26 @@ function isBareSpecifier(specifier) {
  * not expose one. Never throws: a host without the seam is a supported host, it
  * just cannot carry a durable clearing decision.
  *
+ * The default specifier expands to both seam homes (store package first, then
+ * the pre-0.3 session package), so one config value serves hosts on either side
+ * of the 0.3 package move. Any other specifier is an explicit
+ * `host.pluginRecordModule` override and is tried alone.
+ *
  * @param specifier - module to resolve; defaults to {@link PLUGIN_RECORD_MODULE}.
  * @param options - extra resolution anchors, for tests and unusual host layouts.
  */
 export async function resolvePluginRecordWriter(specifier = PLUGIN_RECORD_MODULE, options = {}) {
+    const candidates = specifier === PLUGIN_RECORD_MODULE
+        ? DEFAULT_PLUGIN_RECORD_MODULES
+        : [specifier];
+    for (const candidate of candidates) {
+        const seam = await resolveOne(candidate, options);
+        if (seam !== undefined)
+            return seam;
+    }
+    return undefined;
+}
+async function resolveOne(specifier, options) {
     const direct = seamOf(await importModule(specifier));
     if (direct !== undefined)
         return direct;

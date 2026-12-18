@@ -104,3 +104,49 @@ test("a missing seam and a module without the writer both return undefined", asy
 	assert.equal(await resolvePluginRecordWriter(`no-such-clm-host-${process.pid}`), undefined);
 	assert.equal(PLUGIN_RECORD_MODULE, "@deepseek-ai/dsh-session");
 });
+
+/**
+ * DSH 0.3 moved the seam (and the `Session` class) to
+ * `@deepseek-ai/dsh-session-store`; `@deepseek-ai/dsh-session` still resolves
+ * there but exports no writer. With the config at its default, resolution must
+ * find the store seam instead of latching `unrecordable` on a 0.3 host.
+ */
+test("a 0.3 host with the seam in the store package resolves through the default", async () => {
+	const host = fixture("@deepseek-ai/dsh-session", "export const SESSION_FORMAT_VERSION = 4;");
+	const storeDir = path.join(host.root, "host", "node_modules", "@deepseek-ai", "dsh-session-store");
+	fs.mkdirSync(storeDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(storeDir, "package.json"),
+		JSON.stringify({ name: "@deepseek-ai/dsh-session-store", version: "1.0.0", type: "module", exports: { ".": "./index.mjs" } }),
+		"utf8",
+	);
+	fs.writeFileSync(path.join(storeDir, "index.mjs"), SEAM_SOURCE, "utf8");
+	const seam = await resolvePluginRecordWriter(undefined, { hostEntries: [host.entry] });
+	assert.ok(seam !== undefined, "the store package must provide the seam on a 0.3 host");
+	const session: { records?: { type: string; data: unknown; ignorable: boolean }[] } = {};
+	assert.equal(seam.write(session, "plugin:test/clear", { v: 1 }), 1);
+	assert.equal(session.records?.[0]?.ignorable, true);
+	const loaded = await import(pathToFileURL(path.join(storeDir, "index.mjs")).href);
+	assert.equal(seam.owns?.(new loaded.Session()), true, "the identity check belongs to the store's Session");
+});
+
+/**
+ * An explicit `host.pluginRecordModule` names one module; the default's
+ * candidate list must not silently widen it.
+ */
+test("an explicit pluginRecordModule override is tried alone", async () => {
+	const host = fixture(`fake-override-only-${process.pid}`, "export const unrelated = 1;");
+	const storeDir = path.join(host.root, "host", "node_modules", "@deepseek-ai", "dsh-session-store");
+	fs.mkdirSync(storeDir, { recursive: true });
+	fs.writeFileSync(
+		path.join(storeDir, "package.json"),
+		JSON.stringify({ name: "@deepseek-ai/dsh-session-store", version: "1.0.0", type: "module", exports: { ".": "./index.mjs" } }),
+		"utf8",
+	);
+	fs.writeFileSync(path.join(storeDir, "index.mjs"), SEAM_SOURCE, "utf8");
+	assert.equal(
+		await resolvePluginRecordWriter(host.specifier, { hostEntries: [host.entry] }),
+		undefined,
+		"an override without a seam must not fall forward to the store package",
+	);
+});

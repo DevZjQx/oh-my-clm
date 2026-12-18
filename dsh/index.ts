@@ -36,6 +36,8 @@ import {
 import { dshPromptText } from "../src/features/live-context/context-prompt.ts";
 import type { BlockClearMark } from "../src/features/live-context/context-format.ts";
 import {
+	PLUGIN_RECORD_MODULE,
+	PLUGIN_RECORD_MODULE_STORE,
 	resolvePluginRecordWriter,
 	type PluginRecordSeam,
 } from "../src/features/live-context/plugin-record.ts";
@@ -1726,8 +1728,14 @@ export function apply(ctx: DshContext): void {
 		canary.writer = seam ? { state: "ready", seam } : { state: "missing" };
 		if (!seam) {
 			if (canary.auto.stop !== "breaker") canary.auto.stop = "unrecordable";
+			// The default specifier names the pre-0.3 module, but resolution also
+			// probes the 0.3 store package; the warning must not send a 0.3 user
+			// hunting a seam in a package that no longer owns one.
+			const tried = module === PLUGIN_RECORD_MODULE
+				? `${PLUGIN_RECORD_MODULE_STORE} or ${PLUGIN_RECORD_MODULE}`
+				: module;
 			ctx.logger?.warn?.(
-				`oh-my-clm: autoClear.enabled is set but ${module} exposes no appendPluginRecord seam; clearing stays off for session ${key}`,
+				`oh-my-clm: autoClear.enabled is set but no appendPluginRecord seam was found in ${tried}; clearing stays off for session ${key}`,
 			);
 		} else if (canary.auto.stop === "unrecordable") {
 			delete canary.auto.stop;
